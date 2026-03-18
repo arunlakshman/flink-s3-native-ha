@@ -35,7 +35,7 @@ class S3CheckpointIdCounterTest {
 
         when(s3Client.getObject(
                 any(GetObjectRequest.class),
-                any(AsyncResponseTransformer.class)))
+                anyGetObjectTransformer()))
                 .thenReturn(CompletableFuture.failedFuture(s3Exception(404)))
                 .thenReturn(CompletableFuture.completedFuture(counterBytes(0L, "etag-0")));
 
@@ -58,7 +58,7 @@ class S3CheckpointIdCounterTest {
 
         when(s3Client.getObject(
                 any(GetObjectRequest.class),
-                any(AsyncResponseTransformer.class)))
+                anyGetObjectTransformer()))
                 .thenReturn(CompletableFuture.completedFuture(counterBytes(5L, "etag-5")));
 
         when(s3Client.putObject(any(PutObjectRequest.class), any(AsyncRequestBody.class)))
@@ -82,7 +82,7 @@ class S3CheckpointIdCounterTest {
 
         when(s3Client.getObject(
                 any(GetObjectRequest.class),
-                any(AsyncResponseTransformer.class)))
+                anyGetObjectTransformer()))
                 .thenReturn(CompletableFuture.completedFuture(counterBytes(10L, "etag-10")))
                 .thenReturn(CompletableFuture.completedFuture(counterBytes(11L, "etag-11")));
 
@@ -108,7 +108,7 @@ class S3CheckpointIdCounterTest {
 
         when(s3Client.getObject(
                 any(GetObjectRequest.class),
-                any(AsyncResponseTransformer.class)))
+                anyGetObjectTransformer()))
                 .thenReturn(CompletableFuture.completedFuture(counterBytes(7L, "etag-7")));
 
         when(s3Client.putObject(any(PutObjectRequest.class), any(AsyncRequestBody.class)))
@@ -125,6 +125,10 @@ class S3CheckpointIdCounterTest {
         return ResponseBytes.fromByteArray(
                 GetObjectResponse.builder().eTag(etag).build(),
                 String.valueOf(value).getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static AsyncResponseTransformer<GetObjectResponse, ResponseBytes<GetObjectResponse>> anyGetObjectTransformer() {
+        return any();
     }
 
     private static AwsServiceException s3Exception(int statusCode) {

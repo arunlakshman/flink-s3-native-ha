@@ -148,9 +148,22 @@ public class S3StateHandleStore<T extends Serializable>
 
     @Override
     public List<Tuple2<RetrievableStateHandle<T>, String>> getAllAndLock() throws Exception {
-        // TODO: 1. LIST objects with prefix
-        // TODO: 2. For each object, GET and acquireLock
-        throw new UnsupportedOperationException("TODO: Implement getAllAndLock");
+        String prefix = basePath + "/statehandles/";
+        List<Tuple2<RetrievableStateHandle<T>, String>> result = new ArrayList<>();
+
+        for (S3Object s3Object : listObjects(prefix)) {
+            String logicalPath = getLogicalPathFromDataKey(s3Object.key(), prefix);
+            if (logicalPath == null) {
+                continue;
+            }
+
+            byte[] payload = readObjectBytes(getS3Key(logicalPath));
+            RetrievableStateHandle<T> stateHandle = deserializeHandle(payload);
+            awaitFuture(acquireLock(logicalPath));
+            result.add(Tuple2.of(stateHandle, logicalPath));
+        }
+
+        return result;
     }
 
     @Override
@@ -180,14 +193,18 @@ public class S3StateHandleStore<T extends Serializable>
 
     @Override
     public void releaseAll() throws Exception {
-        // TODO: LIST and DELETE all lock objects belonging to this lockNodeId
-        throw new UnsupportedOperationException("TODO: Implement releaseAll");
+        String statehandlesPrefix = basePath + "/statehandles/";
+        for (S3Object s3Object : listObjects(statehandlesPrefix)) {
+            String key = s3Object.key();
+            if (isOwnedLockKey(key)) {
+                awaitDeleteObject(buildDeleteRequest(key));
+            }
+        }
     }
 
     @Override
     public void clearEntries() throws Exception {
-        // TODO: Recursively DELETE all objects under basePath
-        throw new UnsupportedOperationException("TODO: Implement clearEntries");
+        deleteAllObjectsWithPrefix(basePath + "/statehandles/");
     }
 
     @Override
@@ -367,6 +384,28 @@ public class S3StateHandleStore<T extends Serializable>
             throw e;
         } catch (NumberFormatException e) {
             return false;
+        }
+    }
+
+    private String getLogicalPathFromDataKey(String key, String prefix) {
+        if (key == null || !key.startsWith(prefix) || !key.endsWith("/data")) {
+            return null;
+        }
+
+        String logicalPath = key.substring(prefix.length(), key.length() - "/data".length());
+        return logicalPath.isEmpty() ? null : logicalPath;
+    }
+
+    private boolean isOwnedLockKey(String key) {
+        return key != null && key.contains("/locks/") && key.endsWith("/" + lockNodeId);
+    }
+
+    private void deleteAllObjectsWithPrefix(String prefix) throws Exception {
+        for (S3Object s3Object : listObjects(prefix)) {
+            String key = s3Object.key();
+            if (key != null) {
+                awaitDeleteObject(buildDeleteRequest(key));
+            }
         }
     }
 

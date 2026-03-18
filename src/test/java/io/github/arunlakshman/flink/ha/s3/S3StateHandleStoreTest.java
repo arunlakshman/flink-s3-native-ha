@@ -3,6 +3,7 @@ package io.github.arunlakshman.flink.ha.s3;
 import io.github.arunlakshman.flink.ha.s3.model.S3HaContext;
 import io.github.arunlakshman.flink.ha.s3.model.StringResourceVersion;
 
+import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.runtime.persistence.RetrievableStateStorageHelper;
 import org.apache.flink.runtime.state.RetrievableStateHandle;
 
@@ -221,6 +222,169 @@ class S3StateHandleStoreTest {
         assertEquals(Set.of("alpha", "beta"), new HashSet<>(handles));
     }
 
+    @Test
+    void getAllAndLock_returnsAllHandlesAndAcquiresLocks_forDataEntries() throws Exception {
+        when(s3Client.listObjectsV2(any(ListObjectsV2Request.class)))
+                .thenReturn(CompletableFuture.completedFuture(
+                        ListObjectsV2Response.builder()
+                                .contents(List.of(
+                                        S3Object.builder().key(BASE_PATH + "/statehandles/alpha/data").build(),
+                                        S3Object.builder().key(BASE_PATH + "/statehandles/beta/data").build()))
+                                .build()));
+        when(s3Client.getObject(
+                any(GetObjectRequest.class),
+                org.mockito.ArgumentMatchers.<
+                                AsyncResponseTransformer<
+                                        GetObjectResponse, ResponseBytes<GetObjectResponse>>>
+                        any()))
+                .thenReturn(CompletableFuture.completedFuture(
+                        responseBytes(serializeObject(new TestRetrievableStateHandle("value-alpha")), "etag-a")))
+                .thenReturn(CompletableFuture.completedFuture(
+                        responseBytes(serializeObject(new TestRetrievableStateHandle("value-beta")), "etag-b")));
+        when(s3Client.putObject(any(PutObjectRequest.class), any(AsyncRequestBody.class)))
+                .thenReturn(CompletableFuture.completedFuture(PutObjectResponse.builder().eTag("lock-1").build()))
+                .thenReturn(CompletableFuture.completedFuture(PutObjectResponse.builder().eTag("lock-2").build()));
+
+        List<Tuple2<RetrievableStateHandle<String>, String>> results = store.getAllAndLock();
+
+        assertEquals(2, results.size());
+        assertEquals(Set.of("alpha", "beta"), Set.of(results.get(0).f1, results.get(1).f1));
+        assertEquals(Set.of("value-alpha", "value-beta"),
+                Set.of(results.get(0).f0.retrieveState(), results.get(1).f0.retrieveState()));
+        verify(s3Client, times(2)).putObject(any(PutObjectRequest.class), any(AsyncRequestBody.class));
+    }
+
+    @Test
+    void getAllAndLock_skipsNonDataObjects() throws Exception {
+        when(s3Client.listObjectsV2(any(ListObjectsV2Request.class)))
+                .thenReturn(CompletableFuture.completedFuture(
+                        ListObjectsV2Response.builder()
+                                .contents(List.of(
+                                        S3Object.builder().key(BASE_PATH + "/statehandles/alpha/data").build(),
+                                        S3Object.builder().key(BASE_PATH + "/statehandles/alpha/locks/node-a").build(),
+                                        S3Object.builder().key(BASE_PATH + "/misc/object").build()))
+                                .build()));
+        when(s3Client.getObject(
+                any(GetObjectRequest.class),
+                org.mockito.ArgumentMatchers.<
+                                AsyncResponseTransformer<
+                                        GetObjectResponse, ResponseBytes<GetObjectResponse>>>
+                        any()))
+                .thenReturn(CompletableFuture.completedFuture(
+                        responseBytes(serializeObject(new TestRetrievableStateHandle("value-alpha")), "etag-a")));
+        when(s3Client.putObject(any(PutObjectRequest.class), any(AsyncRequestBody.class)))
+                .thenReturn(CompletableFuture.completedFuture(PutObjectResponse.builder().eTag("lock-1").build()));
+
+        List<Tuple2<RetrievableStateHandle<String>, String>> results = store.getAllAndLock();
+
+        assertEquals(1, results.size());
+        assertEquals("alpha", results.get(0).f1);
+        assertEquals("value-alpha", results.get(0).f0.retrieveState());
+        verify(s3Client, times(1)).getObject(
+                any(GetObjectRequest.class),
+                org.mockito.ArgumentMatchers.<
+                                AsyncResponseTransformer<
+                                        GetObjectResponse, ResponseBytes<GetObjectResponse>>>
+                        any());
+    }
+
+    @Test
+    void getAllAndLock_returnsEmpty_whenNoDataObjects() throws Exception {
+        when(s3Client.listObjectsV2(any(ListObjectsV2Request.class)))
+                .thenReturn(CompletableFuture.completedFuture(
+                        ListObjectsV2Response.builder()
+                                .contents(List.of(
+                                        S3Object.builder().key(BASE_PATH + "/statehandles/alpha/locks/node-a").build(),
+                                        S3Object.builder().key(BASE_PATH + "/misc/object").build()))
+                                .build()));
+
+        List<Tuple2<RetrievableStateHandle<String>, String>> results = store.getAllAndLock();
+
+        assertTrue(results.isEmpty());
+        verify(s3Client, times(0)).getObject(
+                any(GetObjectRequest.class),
+                org.mockito.ArgumentMatchers.<
+                                AsyncResponseTransformer<
+                                        GetObjectResponse, ResponseBytes<GetObjectResponse>>>
+                        any());
+    }
+
+    @Test
+    void releaseAll_deletesOnlyCurrentInstanceLocks() throws Exception {
+        String ownLockNodeId = getLockNodeId(store);
+        when(s3Client.listObjectsV2(any(ListObjectsV2Request.class)))
+                .thenReturn(CompletableFuture.completedFuture(
+                        ListObjectsV2Response.builder()
+                                .contents(List.of(
+                                        S3Object.builder()
+                                                .key(BASE_PATH + "/statehandles/alpha/locks/" + ownLockNodeId)
+                                                .build(),
+                                        S3Object.builder()
+                                                .key(BASE_PATH + "/statehandles/beta/locks/" + ownLockNodeId)
+                                                .build(),
+                                        S3Object.builder()
+                                                .key(BASE_PATH + "/statehandles/alpha/locks/other-node")
+                                                .build()))
+                                .build()));
+        when(s3Client.deleteObject(org.mockito.ArgumentMatchers.<DeleteObjectRequest>any()))
+                .thenReturn(CompletableFuture.completedFuture(DeleteObjectResponse.builder().build()));
+
+        store.releaseAll();
+
+        verify(s3Client, times(2))
+                .deleteObject(org.mockito.ArgumentMatchers.<DeleteObjectRequest>argThat(
+                        request -> request.key().endsWith("/locks/" + ownLockNodeId)));
+    }
+
+    @Test
+    void releaseAll_isIdempotent_whenNoOwnLocksExist() throws Exception {
+        when(s3Client.listObjectsV2(any(ListObjectsV2Request.class)))
+                .thenReturn(CompletableFuture.completedFuture(
+                        ListObjectsV2Response.builder()
+                                .contents(List.of(
+                                        S3Object.builder()
+                                                .key(BASE_PATH + "/statehandles/alpha/locks/node-a")
+                                                .build(),
+                                        S3Object.builder()
+                                                .key(BASE_PATH + "/statehandles/beta/locks/node-b")
+                                                .build()))
+                                .build()));
+
+        store.releaseAll();
+
+        verify(s3Client, times(0)).deleteObject(org.mockito.ArgumentMatchers.<DeleteObjectRequest>any());
+    }
+
+    @Test
+    void clearEntries_deletesAllObjectsUnderStatehandlesPrefix() throws Exception {
+        when(s3Client.listObjectsV2(any(ListObjectsV2Request.class)))
+                .thenReturn(CompletableFuture.completedFuture(
+                        ListObjectsV2Response.builder()
+                                .contents(List.of(
+                                        S3Object.builder().key(BASE_PATH + "/statehandles/alpha/data").build(),
+                                        S3Object.builder().key(BASE_PATH + "/statehandles/alpha/locks/node-a").build(),
+                                        S3Object.builder().key(BASE_PATH + "/statehandles/beta/data").build()))
+                                .build()));
+        when(s3Client.deleteObject(org.mockito.ArgumentMatchers.<DeleteObjectRequest>any()))
+                .thenReturn(CompletableFuture.completedFuture(DeleteObjectResponse.builder().build()));
+
+        store.clearEntries();
+
+        verify(s3Client, times(3))
+                .deleteObject(org.mockito.ArgumentMatchers.<DeleteObjectRequest>any());
+    }
+
+    @Test
+    void clearEntries_handlesEmptyPrefixWithoutFailure() throws Exception {
+        when(s3Client.listObjectsV2(any(ListObjectsV2Request.class)))
+                .thenReturn(CompletableFuture.completedFuture(
+                        ListObjectsV2Response.builder().contents(List.of()).build()));
+
+        store.clearEntries();
+
+        verify(s3Client, times(0)).deleteObject(org.mockito.ArgumentMatchers.<DeleteObjectRequest>any());
+    }
+
     private static ResponseBytes<GetObjectResponse> responseBytes(String payload, String etag) {
         return responseBytes(payload.getBytes(StandardCharsets.UTF_8), etag);
     }
@@ -240,6 +404,12 @@ class S3StateHandleStoreTest {
             oos.flush();
             return baos.toByteArray();
         }
+    }
+
+    private static String getLockNodeId(S3StateHandleStore<?> stateHandleStore) throws Exception {
+        java.lang.reflect.Field lockNodeIdField = S3StateHandleStore.class.getDeclaredField("lockNodeId");
+        lockNodeIdField.setAccessible(true);
+        return (String) lockNodeIdField.get(stateHandleStore);
     }
 
     private static final class TestRetrievableStateHandle
