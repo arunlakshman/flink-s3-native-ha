@@ -2,12 +2,15 @@ package io.github.arunlakshman.flink.ha.s3;
 
 import io.github.arunlakshman.flink.ha.s3.model.S3HaContext;
 
+import org.apache.flink.api.common.JobStatus;
 import org.junit.jupiter.api.Test;
 import software.amazon.awssdk.awscore.exception.AwsServiceException;
 import software.amazon.awssdk.core.ResponseBytes;
 import software.amazon.awssdk.core.async.AsyncRequestBody;
 import software.amazon.awssdk.core.async.AsyncResponseTransformer;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
+import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
+import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
@@ -16,10 +19,14 @@ import software.amazon.awssdk.services.s3.model.S3Exception;
 
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -119,6 +126,67 @@ class S3CheckpointIdCounterTest {
 
         assertEquals(42L, counter.get());
         verify(s3Client).putObject(any(PutObjectRequest.class), any(AsyncRequestBody.class));
+    }
+
+    @Test
+    void shutdownDeletesCounterForFinishedStatus() throws Exception {
+        S3AsyncClient s3Client = mock(S3AsyncClient.class);
+        S3HaContext context = mock(S3HaContext.class);
+        when(context.getS3Client()).thenReturn(s3Client);
+        when(context.getBucketName()).thenReturn("bucket-a");
+        when(s3Client.deleteObject(any(DeleteObjectRequest.class)))
+                .thenReturn(CompletableFuture.completedFuture(DeleteObjectResponse.builder().build()));
+
+        S3CheckpointIdCounter counter = new S3CheckpointIdCounter(context, "cluster/jobs/job-1/checkpoint_id_counter");
+
+        counter.shutdown(JobStatus.FINISHED).get();
+
+        verify(s3Client).deleteObject(any(DeleteObjectRequest.class));
+    }
+
+    @Test
+    void shutdownDoesNotDeleteCounterForFailedStatus() throws Exception {
+        S3AsyncClient s3Client = mock(S3AsyncClient.class);
+        S3HaContext context = mock(S3HaContext.class);
+        when(context.getS3Client()).thenReturn(s3Client);
+        when(context.getBucketName()).thenReturn("bucket-a");
+
+        S3CheckpointIdCounter counter = new S3CheckpointIdCounter(context, "cluster/jobs/job-1/checkpoint_id_counter");
+
+        counter.shutdown(JobStatus.FAILED).get();
+
+        verify(s3Client, never()).deleteObject(any(DeleteObjectRequest.class));
+    }
+
+    @Test
+    void shutdownTreatsDelete404AsSuccess() throws Exception {
+        S3AsyncClient s3Client = mock(S3AsyncClient.class);
+        S3HaContext context = mock(S3HaContext.class);
+        when(context.getS3Client()).thenReturn(s3Client);
+        when(context.getBucketName()).thenReturn("bucket-a");
+        when(s3Client.deleteObject(any(DeleteObjectRequest.class)))
+                .thenReturn(CompletableFuture.failedFuture(s3Exception(404)));
+
+        S3CheckpointIdCounter counter = new S3CheckpointIdCounter(context, "cluster/jobs/job-1/checkpoint_id_counter");
+
+        CompletableFuture<Void> result = counter.shutdown(JobStatus.FINISHED);
+        assertTrue(result.isDone());
+        result.get();
+    }
+
+    @Test
+    void shutdownPropagatesDeleteFailureForNon404() {
+        S3AsyncClient s3Client = mock(S3AsyncClient.class);
+        S3HaContext context = mock(S3HaContext.class);
+        when(context.getS3Client()).thenReturn(s3Client);
+        when(context.getBucketName()).thenReturn("bucket-a");
+        when(s3Client.deleteObject(any(DeleteObjectRequest.class)))
+                .thenReturn(CompletableFuture.failedFuture(s3Exception(500)));
+
+        S3CheckpointIdCounter counter = new S3CheckpointIdCounter(context, "cluster/jobs/job-1/checkpoint_id_counter");
+
+        CompletableFuture<Void> result = counter.shutdown(JobStatus.FINISHED);
+        assertThrows(ExecutionException.class, result::get);
     }
 
     private static ResponseBytes<GetObjectResponse> counterBytes(long value, String etag) {

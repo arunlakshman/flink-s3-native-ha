@@ -1,5 +1,6 @@
 package io.github.arunlakshman.flink.ha.s3;
 
+import io.github.arunlakshman.flink.ha.s3.config.S3HaConfiguration;
 import io.github.arunlakshman.flink.ha.s3.model.S3HaContext;
 
 import org.apache.flink.runtime.leaderelection.LeaderElectionDriver;
@@ -7,6 +8,21 @@ import org.apache.flink.runtime.leaderelection.LeaderInformation;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import software.amazon.awssdk.awscore.AwsRequestOverrideConfiguration;
+import software.amazon.awssdk.awscore.exception.AwsServiceException;
+import software.amazon.awssdk.core.ResponseBytes;
+import software.amazon.awssdk.core.async.AsyncRequestBody;
+import software.amazon.awssdk.core.async.AsyncResponseTransformer;
+import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectResponse;
+
+import java.nio.charset.StandardCharsets;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 
 import static org.apache.flink.util.Preconditions.checkNotNull;
 
@@ -50,6 +66,13 @@ public class S3LeaderElectionDriver implements LeaderElectionDriver {
     /** The listener to notify of leadership events. */
     private final LeaderElectionDriver.Listener listener;
 
+    private final Object lifecycleLock = new Object();
+
+    private volatile boolean closed;
+    private volatile String currentComponentId;
+    private volatile LeaderInformation currentLeaderInformation = LeaderInformation.empty();
+    private volatile String currentLeaderEtag;
+
     /**
      * Creates an S3LeaderElectionDriver with pre-configured S3 context.
      *
@@ -77,9 +100,32 @@ public class S3LeaderElectionDriver implements LeaderElectionDriver {
      */
     @Override
     public void publishLeaderInformation(String componentId, LeaderInformation leaderInformation) {
-        // TODO: PUT leader object to S3 with lease information
-        // Path: context.getLeaderPath(componentId)
-        throw new UnsupportedOperationException("TODO: Implement publishLeaderInformation");
+        checkNotNull(componentId, "Component ID");
+        checkNotNull(leaderInformation, "Leader information");
+        if (closed) {
+            return;
+        }
+
+        String key = context.getLeaderPath(componentId);
+        byte[] payload = serializePayload(componentId, leaderInformation);
+        PutObjectRequest request = buildPutRequest(key, currentLeaderEtag == null, currentLeaderEtag);
+
+        try {
+            PutObjectResponse response =
+                    awaitFuture(context.getS3Client().putObject(request, AsyncRequestBody.fromBytes(payload)));
+            this.currentComponentId = componentId;
+            this.currentLeaderInformation = leaderInformation;
+            this.currentLeaderEtag = response.eTag();
+        } catch (AwsServiceException e) {
+            if (isPreconditionFailed(e)) {
+                clearLeadershipState();
+                listener.onRevokeLeadership();
+                return;
+            }
+            reportError(e);
+        } catch (Exception e) {
+            reportError(e);
+        }
     }
 
     /**
@@ -91,9 +137,30 @@ public class S3LeaderElectionDriver implements LeaderElectionDriver {
      */
     @Override
     public void deleteLeaderInformation(String componentId) {
-        // TODO: DELETE leader object from S3
-        // Path: context.getLeaderPath(componentId)
-        throw new UnsupportedOperationException("TODO: Implement deleteLeaderInformation");
+        checkNotNull(componentId, "Component ID");
+        if (closed || !ownsLocalLeadershipFor(componentId)) {
+            return;
+        }
+
+        String key = context.getLeaderPath(componentId);
+        try {
+            Optional<io.github.arunlakshman.flink.ha.s3.model.LeaderInformation> remoteInfo =
+                    readRemoteLeaderInformation(key);
+            if (remoteInfo.isEmpty() || !isOwnedByCurrentLeader(remoteInfo.get())) {
+                return;
+            }
+
+            awaitFuture(context.getS3Client().deleteObject(buildDeleteRequest(key)));
+            clearLeadershipState();
+        } catch (AwsServiceException e) {
+            if (isNotFound(e)) {
+                clearLeadershipState();
+                return;
+            }
+            reportError(e);
+        } catch (Exception e) {
+            reportError(e);
+        }
     }
 
     /**
@@ -103,8 +170,24 @@ public class S3LeaderElectionDriver implements LeaderElectionDriver {
      */
     @Override
     public boolean hasLeadership() {
-        // TODO: Check current leadership state
-        throw new UnsupportedOperationException("TODO: Implement hasLeadership");
+        if (closed || currentComponentId == null || currentLeaderInformation.isEmpty()) {
+            return false;
+        }
+
+        String key = context.getLeaderPath(currentComponentId);
+        try {
+            Optional<io.github.arunlakshman.flink.ha.s3.model.LeaderInformation> remoteInfo =
+                    readRemoteLeaderInformation(key);
+            return remoteInfo.filter(this::isOwnedByCurrentLeader).filter(this::isLeaseValid).isPresent();
+        } catch (AwsServiceException e) {
+            if (!isNotFound(e)) {
+                reportError(e);
+            }
+            return false;
+        } catch (Exception e) {
+            reportError(e);
+            return false;
+        }
     }
 
     /**
@@ -114,10 +197,17 @@ public class S3LeaderElectionDriver implements LeaderElectionDriver {
      */
     @Override
     public void close() throws Exception {
-        LOG.info("Closing S3 leader election driver");
-        // TODO: Stop scheduled tasks (lease renewal, polling)
-        // TODO: Release leadership if held
-        throw new UnsupportedOperationException("TODO: Implement close");
+        synchronized (lifecycleLock) {
+            if (closed) {
+                return;
+            }
+            LOG.info("Closing S3 leader election driver");
+            if (currentComponentId != null) {
+                deleteLeaderInformation(currentComponentId);
+            }
+            closed = true;
+            clearLeadershipState();
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -127,5 +217,121 @@ public class S3LeaderElectionDriver implements LeaderElectionDriver {
     /** Returns the S3 context. Package-private for testing. */
     S3HaContext getContext() {
         return context;
+    }
+
+    private PutObjectRequest buildPutRequest(String key, boolean createOnly, String etag) {
+        PutObjectRequest.Builder requestBuilder =
+                PutObjectRequest.builder()
+                        .bucket(context.getBucketName())
+                        .key(key);
+
+        AwsRequestOverrideConfiguration.Builder overrideBuilder = AwsRequestOverrideConfiguration.builder();
+        if (createOnly) {
+            overrideBuilder.putHeader("If-None-Match", "*");
+        } else if (etag != null) {
+            overrideBuilder.putHeader("If-Match", etag);
+        }
+
+        return requestBuilder.overrideConfiguration(overrideBuilder.build()).build();
+    }
+
+    private DeleteObjectRequest buildDeleteRequest(String key) {
+        return DeleteObjectRequest.builder()
+                .bucket(context.getBucketName())
+                .key(key)
+                .build();
+    }
+
+    private byte[] serializePayload(String componentId, LeaderInformation leaderInformation) {
+        String leaderAddress = leaderInformation.getLeaderAddress();
+        java.util.UUID leaderSessionId = leaderInformation.getLeaderSessionID();
+        if (leaderAddress == null || leaderSessionId == null) {
+            throw new IllegalArgumentException("Leader information must include non-null address and session ID");
+        }
+
+        long leaseDuration = S3HaConfiguration.DEFAULT_LEASE_DURATION;
+        io.github.arunlakshman.flink.ha.s3.model.LeaderInformation payload =
+                new io.github.arunlakshman.flink.ha.s3.model.LeaderInformation(
+                        leaderAddress,
+                        leaderSessionId.toString(),
+                        System.currentTimeMillis(),
+                        leaseDuration,
+                        componentId,
+                        context.getClusterId(),
+                        null);
+        return S3Utils.encodeLeaderInformation(payload).getBytes(StandardCharsets.UTF_8);
+    }
+
+    private Optional<io.github.arunlakshman.flink.ha.s3.model.LeaderInformation> readRemoteLeaderInformation(
+            String key)
+            throws Exception {
+        ResponseBytes<GetObjectResponse> objectBytes =
+                awaitFuture(
+                        context.getS3Client()
+                                .getObject(
+                                        GetObjectRequest.builder()
+                                                .bucket(context.getBucketName())
+                                                .key(key)
+                                                .build(),
+                                        AsyncResponseTransformer.toBytes()));
+        String payload = objectBytes.asUtf8String();
+        return S3Utils.parseLeaderInformationSafely(payload);
+    }
+
+    private boolean isLeaseValid(io.github.arunlakshman.flink.ha.s3.model.LeaderInformation remoteInfo) {
+        long leaseEnd = remoteInfo.getLeaseTimestamp() + remoteInfo.getLeaseDuration();
+        return System.currentTimeMillis() <= leaseEnd;
+    }
+
+    private boolean isOwnedByCurrentLeader(io.github.arunlakshman.flink.ha.s3.model.LeaderInformation remoteInfo) {
+        if (currentLeaderInformation.isEmpty()) {
+            return false;
+        }
+
+        String localAddress = currentLeaderInformation.getLeaderAddress();
+        java.util.UUID localSessionId = currentLeaderInformation.getLeaderSessionID();
+        if (localAddress == null || localSessionId == null) {
+            return false;
+        }
+
+        return localAddress.equals(remoteInfo.getLeaderAddress())
+                && localSessionId.toString().equals(remoteInfo.getLeaderSessionId());
+    }
+
+    private boolean ownsLocalLeadershipFor(String componentId) {
+        return currentComponentId != null
+                && currentLeaderEtag != null
+                && currentComponentId.equals(componentId)
+                && !currentLeaderInformation.isEmpty();
+    }
+
+    private void clearLeadershipState() {
+        currentComponentId = null;
+        currentLeaderEtag = null;
+        currentLeaderInformation = LeaderInformation.empty();
+    }
+
+    private static boolean isPreconditionFailed(AwsServiceException e) {
+        return e.statusCode() == 412;
+    }
+
+    private static boolean isNotFound(AwsServiceException e) {
+        return e.statusCode() == 404;
+    }
+
+    private void reportError(Throwable throwable) {
+        listener.onError(throwable);
+    }
+
+    private static <T> T awaitFuture(CompletableFuture<T> future) throws Exception {
+        try {
+            return future.get();
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof Exception) {
+                throw (Exception) cause;
+            }
+            throw e;
+        }
     }
 }

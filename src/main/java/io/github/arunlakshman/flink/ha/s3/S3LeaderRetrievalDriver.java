@@ -2,11 +2,25 @@ package io.github.arunlakshman.flink.ha.s3;
 
 import io.github.arunlakshman.flink.ha.s3.model.S3HaContext;
 
+import org.apache.flink.runtime.leaderelection.LeaderInformation;
 import org.apache.flink.runtime.leaderretrieval.LeaderRetrievalDriver;
 import org.apache.flink.runtime.leaderretrieval.LeaderRetrievalEventHandler;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import software.amazon.awssdk.awscore.exception.AwsServiceException;
+import software.amazon.awssdk.core.ResponseBytes;
+import software.amazon.awssdk.core.async.AsyncResponseTransformer;
+import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 import static org.apache.flink.util.Preconditions.checkNotNull;
 
@@ -31,6 +45,7 @@ import static org.apache.flink.util.Preconditions.checkNotNull;
 public class S3LeaderRetrievalDriver implements LeaderRetrievalDriver {
 
     private static final Logger LOG = LoggerFactory.getLogger(S3LeaderRetrievalDriver.class);
+    private static final long POLL_INTERVAL_MS = 100L;
 
     /** The S3 context containing client, bucket, paths, and configuration. */
     private final S3HaContext context;
@@ -40,6 +55,12 @@ public class S3LeaderRetrievalDriver implements LeaderRetrievalDriver {
 
     /** The event handler to notify of leader changes. */
     private final LeaderRetrievalEventHandler eventHandler;
+    private final ScheduledExecutorService pollExecutor;
+    private final ScheduledFuture<?> pollingTask;
+    private final Object lock = new Object();
+
+    private volatile LeaderInformation lastLeaderInformation = LeaderInformation.empty();
+    private volatile boolean closed;
 
     /**
      * Creates an S3LeaderRetrievalDriver with pre-configured S3 context.
@@ -58,8 +79,21 @@ public class S3LeaderRetrievalDriver implements LeaderRetrievalDriver {
         
         LOG.info("Created S3 leader retrieval driver for path: s3://{}/{}", 
                 context.getBucketName(), leaderPath);
-        
-        // TODO: Start polling task
+
+        this.pollExecutor = Executors.newSingleThreadScheduledExecutor(
+                runnable -> {
+                    Thread thread = new Thread(runnable, "s3-leader-retrieval-poller");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+
+        pollAndNotify();
+        this.pollingTask =
+                pollExecutor.scheduleWithFixedDelay(
+                        this::pollAndNotifySafely,
+                        POLL_INTERVAL_MS,
+                        POLL_INTERVAL_MS,
+                        TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -69,11 +103,16 @@ public class S3LeaderRetrievalDriver implements LeaderRetrievalDriver {
      */
     @Override
     public void close() throws Exception {
-        LOG.info("Closing S3 leader retrieval driver for path: s3://{}/{}", 
-                context.getBucketName(), leaderPath);
-        // TODO: Cancel polling task
-        // TODO: Release resources
-        throw new UnsupportedOperationException("TODO: Implement close");
+        synchronized (lock) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            LOG.info("Closing S3 leader retrieval driver for path: s3://{}/{}",
+                    context.getBucketName(), leaderPath);
+            pollingTask.cancel(true);
+            pollExecutor.shutdownNow();
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -88,5 +127,65 @@ public class S3LeaderRetrievalDriver implements LeaderRetrievalDriver {
     /** Returns the leader path. Package-private for testing. */
     String getLeaderPath() {
         return leaderPath;
+    }
+
+    private void pollAndNotifySafely() {
+        try {
+            pollAndNotify();
+        } catch (Exception e) {
+            LOG.debug("Leader retrieval poll failed for path: s3://{}/{}",
+                    context.getBucketName(), leaderPath, e);
+        }
+    }
+
+    private void pollAndNotify() {
+        if (closed) {
+            return;
+        }
+
+        LeaderInformation leaderInformation = readLeaderInformation();
+        LeaderInformation previous = lastLeaderInformation;
+        if (!leaderInformation.equals(previous)) {
+            lastLeaderInformation = leaderInformation;
+            eventHandler.notifyLeaderAddress(leaderInformation);
+        }
+    }
+
+    private LeaderInformation readLeaderInformation() {
+        try {
+            ResponseBytes<GetObjectResponse> response =
+                    context.getS3Client()
+                            .getObject(
+                                    GetObjectRequest.builder()
+                                            .bucket(context.getBucketName())
+                                            .key(leaderPath)
+                                            .build(),
+                                    AsyncResponseTransformer.toBytes())
+                            .get();
+
+            String payload = response.asUtf8String();
+            Optional<io.github.arunlakshman.flink.ha.s3.model.LeaderInformation> parsed =
+                    S3Utils.parseLeaderInformationSafely(payload);
+
+            if (parsed.isEmpty()) {
+                return LeaderInformation.empty();
+            }
+
+            io.github.arunlakshman.flink.ha.s3.model.LeaderInformation info = parsed.get();
+            String address = info.getLeaderAddress();
+            String sessionId = info.getLeaderSessionId();
+            if (address == null || sessionId == null) {
+                return LeaderInformation.empty();
+            }
+            return LeaderInformation.known(UUID.fromString(sessionId), address);
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof AwsServiceException && ((AwsServiceException) cause).statusCode() == 404) {
+                return LeaderInformation.empty();
+            }
+            return LeaderInformation.empty();
+        } catch (Exception e) {
+            return LeaderInformation.empty();
+        }
     }
 }

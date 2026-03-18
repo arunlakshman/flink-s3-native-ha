@@ -114,7 +114,7 @@ public class S3StateHandleStore<T extends Serializable>
     }
 
     // ------------------------------------------------------------------------
-    //  StateHandleStore Interface Methods (TODO Stubs)
+    //  StateHandleStore Interface Methods
     // ------------------------------------------------------------------------
 
     @Override

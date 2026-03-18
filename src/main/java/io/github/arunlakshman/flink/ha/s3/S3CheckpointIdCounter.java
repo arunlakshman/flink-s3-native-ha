@@ -11,12 +11,14 @@ import software.amazon.awssdk.awscore.exception.AwsServiceException;
 import software.amazon.awssdk.core.ResponseBytes;
 import software.amazon.awssdk.core.async.AsyncRequestBody;
 import software.amazon.awssdk.core.async.AsyncResponseTransformer;
+import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 
 import static org.apache.flink.util.Preconditions.checkNotNull;
@@ -176,9 +178,36 @@ public class S3CheckpointIdCounter implements CheckpointIDCounter {
     public CompletableFuture<Void> shutdown(JobStatus jobStatus) {
         LOG.info("Shutting down S3 checkpoint ID counter with status: {}", jobStatus);
 
-        // TODO: If job finished successfully, optionally delete counter object
-        // For now, return completed future
-        return CompletableFuture.completedFuture(null);
+        if (jobStatus != JobStatus.FINISHED) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        DeleteObjectRequest request =
+                DeleteObjectRequest.builder()
+                        .bucket(context.getBucketName())
+                        .key(counterPath)
+                        .build();
+
+        return context.getS3Client()
+                .deleteObject(request)
+                .handle(
+                        (response, throwable) -> {
+                            if (throwable == null) {
+                                return null;
+                            }
+
+                            Throwable cause =
+                                    throwable instanceof CompletionException
+                                            ? throwable.getCause()
+                                            : throwable;
+
+                            if (cause instanceof AwsServiceException
+                                    && ((AwsServiceException) cause).statusCode() == 404) {
+                                return null;
+                            }
+
+                            throw new CompletionException(cause);
+                        });
     }
 
     private CounterSnapshot readCounterSnapshot() throws Exception {
