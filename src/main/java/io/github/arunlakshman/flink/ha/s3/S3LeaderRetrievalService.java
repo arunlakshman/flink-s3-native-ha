@@ -38,13 +38,14 @@ public class S3LeaderRetrievalService implements LeaderRetrievalService {
      * Creates an S3LeaderRetrievalService with pre-configured S3 context.
      *
      * @param context The S3 HA context containing client, bucket, and paths
-     * @param leaderPath The full S3 key path for the leader object
+     * @param leaderName The leader component name (e.g., "resource_manager")
      */
     public S3LeaderRetrievalService(
             S3HaContext context,
-            String leaderPath) {
+            String leaderName) {
         this.context = checkNotNull(context, "S3 context");
-        this.leaderPath = checkNotNull(leaderPath, "Leader path");
+        this.leaderPath = checkNotNull(context.getLeaderPath(leaderName), "Leader path");
+        LOG.debug("Creating leader retrieval service for '{}' at path: {}", leaderName, this.leaderPath);
     }
 
     /**

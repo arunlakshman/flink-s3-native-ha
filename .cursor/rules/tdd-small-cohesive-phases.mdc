@@ -1,0 +1,36 @@
+---
+description: TDD workflow for small cohesive and verifiable phases
+alwaysApply: true
+---
+
+# TDD Small Modular Workflow
+
+Use TDD by default for implementation work in this repo.
+
+## Core Rules
+
+- Build in small, cohesive slices (one module/concern per phase).
+- Write tests first (RED), then implement minimum code (GREEN), then refactor.
+- Do not expand scope until current phase tests pass.
+- Every phase must end with explicit, runnable verification steps and results.
+
+## Required Phase Shape
+
+1. Define a narrow module boundary and acceptance criteria.
+2. Add failing tests that capture expected behavior and edge cases.
+3. Implement only enough code to pass those tests.
+4. Refactor without changing behavior.
+5. Run targeted tests and report pass/fail summary.
+
+## Good vs Bad
+
+- Good: Add 4-6 tests for one class contract, implement only those methods, verify with targeted test command.
+- Bad: Implement multiple subsystems first, then add tests later.
+
+## Completion Standard
+
+A phase is complete only when:
+
+- targeted tests pass,
+- no new regressions are introduced in existing related tests,
+- acceptance criteria are satisfied and reported clearly.

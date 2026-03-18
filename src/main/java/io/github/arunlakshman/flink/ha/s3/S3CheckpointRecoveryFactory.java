@@ -46,9 +46,6 @@ public class S3CheckpointRecoveryFactory implements CheckpointRecoveryFactory {
     /** The S3 context containing client, bucket, paths, and configuration. */
     private final S3HaContext context;
 
-    /** Executor for IO operations. */
-    private final Executor ioExecutor;
-
     /**
      * Creates an S3CheckpointRecoveryFactory with pre-configured S3 context.
      *
@@ -59,7 +56,6 @@ public class S3CheckpointRecoveryFactory implements CheckpointRecoveryFactory {
             S3HaContext context,
             Executor ioExecutor) {
         this.context = checkNotNull(context, "S3 context");
-        this.ioExecutor = checkNotNull(ioExecutor, "IO executor");
     }
 
     /**

@@ -3,13 +3,20 @@ package io.github.arunlakshman.flink.ha.s3;
 import io.github.arunlakshman.flink.ha.s3.model.LeaderInformation;
 import io.github.arunlakshman.flink.ha.s3.model.S3HaContext;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
 import org.apache.flink.api.common.JobID;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.core.execution.RecoveryClaimMode;
 import org.apache.flink.runtime.checkpoint.CompletedCheckpoint;
 import org.apache.flink.runtime.checkpoint.CompletedCheckpointStore;
+import org.apache.flink.runtime.checkpoint.DefaultCompletedCheckpointStore;
+import org.apache.flink.runtime.checkpoint.DefaultCompletedCheckpointStoreUtils;
 import org.apache.flink.runtime.highavailability.HighAvailabilityServicesUtils;
+import org.apache.flink.runtime.jobmanager.DefaultExecutionPlanStore;
 import org.apache.flink.runtime.jobmanager.ExecutionPlanStore;
+import org.apache.flink.runtime.jobmanager.NoOpExecutionPlanStoreWatcher;
 import org.apache.flink.runtime.persistence.RetrievableStateStorageHelper;
 import org.apache.flink.runtime.persistence.filesystem.FileSystemStateStorageHelper;
 import org.apache.flink.runtime.state.SharedStateRegistryFactory;
@@ -18,6 +25,7 @@ import org.apache.flink.streaming.api.graph.ExecutionPlan;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Collection;
 import java.util.Optional;
 import java.util.concurrent.Executor;
 
@@ -40,6 +48,7 @@ import java.util.concurrent.Executor;
 public final class S3Utils {
 
     private static final Logger LOG = LoggerFactory.getLogger(S3Utils.class);
+    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
     private static final String COMPLETED_CHECKPOINT_FILE_SUFFIX = "completedCheckpoint";
     private static final String EXECUTION_PLAN_FILE_PREFIX = "executionPlan";
@@ -59,8 +68,15 @@ public final class S3Utils {
      * @return JSON string representation
      */
     public static String encodeLeaderInformation(LeaderInformation leaderInfo) {
-        // TODO: Serialize LeaderInformation to JSON using Jackson
-        throw new UnsupportedOperationException("TODO: Implement encodeLeaderInformation");
+        if (leaderInfo == null) {
+            throw new IllegalArgumentException("Leader information must not be null");
+        }
+
+        try {
+            return OBJECT_MAPPER.writeValueAsString(leaderInfo);
+        } catch (JsonProcessingException e) {
+            throw new IllegalArgumentException("Could not serialize leader information", e);
+        }
     }
 
     /**
@@ -86,8 +102,15 @@ public final class S3Utils {
      * @throws IllegalArgumentException if parsing fails
      */
     public static LeaderInformation parseLeaderInformation(String json) {
-        // TODO: Deserialize JSON to LeaderInformation using Jackson
-        throw new UnsupportedOperationException("TODO: Implement parseLeaderInformation");
+        if (json == null || json.trim().isEmpty()) {
+            throw new IllegalArgumentException("Leader information JSON must not be null or empty");
+        }
+
+        try {
+            return OBJECT_MAPPER.readValue(json, LeaderInformation.class);
+        } catch (Exception e) {
+            throw new IllegalArgumentException("Could not deserialize leader information", e);
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -152,10 +175,18 @@ public final class S3Utils {
                         context.getCheckpointPath(jobId),
                         stateStorage);
 
-        // TODO: Wire DefaultCompletedCheckpointStore with S3StateHandleStore
-        // The actual wiring depends on Flink version's DefaultCompletedCheckpointStore constructor
-        throw new UnsupportedOperationException(
-                "TODO: Complete wiring of DefaultCompletedCheckpointStore with S3StateHandleStore");
+        // Retrieve any existing completed checkpoints from S3
+        Collection<CompletedCheckpoint> checkpoints =
+                DefaultCompletedCheckpointStoreUtils.retrieveCompletedCheckpoints(
+                        stateHandleStore, S3CheckpointStoreUtil.INSTANCE);
+
+        return new DefaultCompletedCheckpointStore<>(
+                maxNumberOfCheckpointsToRetain,
+                stateHandleStore,
+                S3CheckpointStoreUtil.INSTANCE,
+                checkpoints,
+                sharedStateRegistryFactory.create(ioExecutor, checkpoints, recoveryClaimMode),
+                ioExecutor);
     }
 
     /**
@@ -185,9 +216,10 @@ public final class S3Utils {
                         context.getJobGraphsBasePath(),
                         stateStorage);
 
-        // TODO: Wire DefaultExecutionPlanStore with S3StateHandleStore
-        // The actual wiring depends on Flink version's DefaultExecutionPlanStore constructor
-        throw new UnsupportedOperationException(
-                "TODO: Complete wiring of DefaultExecutionPlanStore with S3StateHandleStore");
+                        return new DefaultExecutionPlanStore<>(
+                            stateHandleStore,
+                            NoOpExecutionPlanStoreWatcher.INSTANCE,
+                            S3ExecutionPlanStoreUtil.INSTANCE);
+
     }
 }

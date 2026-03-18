@@ -4,11 +4,20 @@ import io.github.arunlakshman.flink.ha.s3.model.S3HaContext;
 
 import org.apache.flink.api.common.JobStatus;
 import org.apache.flink.runtime.checkpoint.CheckpointIDCounter;
-
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import software.amazon.awssdk.awscore.AwsRequestOverrideConfiguration;
+import software.amazon.awssdk.awscore.exception.AwsServiceException;
+import software.amazon.awssdk.core.ResponseBytes;
+import software.amazon.awssdk.core.async.AsyncRequestBody;
+import software.amazon.awssdk.core.async.AsyncResponseTransformer;
+import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 
 import static org.apache.flink.util.Preconditions.checkNotNull;
 
@@ -34,6 +43,8 @@ import static org.apache.flink.util.Preconditions.checkNotNull;
 public class S3CheckpointIdCounter implements CheckpointIDCounter {
 
     private static final Logger LOG = LoggerFactory.getLogger(S3CheckpointIdCounter.class);
+    private static final int MAX_CAS_RETRIES = 10;
+    private static final long RETRY_BACKOFF_MS = 25L;
 
     /** The S3 context containing client, bucket, paths, and configuration. */
     private final S3HaContext context;
@@ -65,9 +76,29 @@ public class S3CheckpointIdCounter implements CheckpointIDCounter {
      */
     @Override
     public void start() throws Exception {
-        // TODO: Load current counter value from S3
-        // If object doesn't exist, initialize to 0
-        throw new UnsupportedOperationException("TODO: Implement start");
+        try {
+            CounterSnapshot snapshot = readCounterSnapshot();
+            currentCount = snapshot.counterValue;
+        } catch (AwsServiceException e) {
+            if (e.statusCode() != 404) {
+                throw e;
+            }
+
+            // Counter does not exist yet. Initialize it to zero.
+            try {
+                writeCounterValue(0L, null, true);
+            } catch (AwsServiceException initException) {
+                if (initException.statusCode() != 412) {
+                    throw initException;
+                }
+                // Another process initialized concurrently. Fall through and re-read.
+            }
+
+            CounterSnapshot snapshot = readCounterSnapshot();
+            currentCount = snapshot.counterValue;
+        }
+
+        LOG.debug("Started S3 checkpoint ID counter at {} with value {}", counterPath, currentCount);
     }
 
     /**
@@ -79,8 +110,24 @@ public class S3CheckpointIdCounter implements CheckpointIDCounter {
      */
     @Override
     public long getAndIncrement() throws Exception {
-        // TODO: Implement atomic get-and-increment using S3 conditional PUT
-        throw new UnsupportedOperationException("TODO: Implement getAndIncrement");
+        for (int attempt = 1; attempt <= MAX_CAS_RETRIES; attempt++) {
+            CounterSnapshot snapshot = readCounterSnapshot();
+            long nextValue = snapshot.counterValue + 1;
+
+            try {
+                writeCounterValue(nextValue, snapshot.eTag, false);
+                currentCount = nextValue;
+                return snapshot.counterValue;
+            } catch (AwsServiceException e) {
+                if (e.statusCode() != 412 || attempt == MAX_CAS_RETRIES) {
+                    throw e;
+                }
+
+                Thread.sleep(RETRY_BACKOFF_MS * attempt);
+            }
+        }
+
+        throw new IllegalStateException("Unreachable: CAS loop should have returned or thrown");
     }
 
     /**
@@ -103,8 +150,18 @@ public class S3CheckpointIdCounter implements CheckpointIDCounter {
      */
     @Override
     public void setCount(long newCount) throws Exception {
-        // TODO: PUT new counter value to S3
-        throw new UnsupportedOperationException("TODO: Implement setCount");
+        try {
+            CounterSnapshot snapshot = readCounterSnapshot();
+            writeCounterValue(newCount, snapshot.eTag, false);
+        } catch (AwsServiceException e) {
+            if (e.statusCode() == 404) {
+                writeCounterValue(newCount, null, true);
+            } else {
+                throw e;
+            }
+        }
+
+        currentCount = newCount;
     }
 
     /**
@@ -118,10 +175,74 @@ public class S3CheckpointIdCounter implements CheckpointIDCounter {
     @Override
     public CompletableFuture<Void> shutdown(JobStatus jobStatus) {
         LOG.info("Shutting down S3 checkpoint ID counter with status: {}", jobStatus);
-        
+
         // TODO: If job finished successfully, optionally delete counter object
         // For now, return completed future
         return CompletableFuture.completedFuture(null);
+    }
+
+    private CounterSnapshot readCounterSnapshot() throws Exception {
+        final ResponseBytes<GetObjectResponse> response;
+        try {
+            response =
+                    context.getS3Client()
+                            .getObject(
+                                    GetObjectRequest.builder()
+                                            .bucket(context.getBucketName())
+                                            .key(counterPath)
+                                            .build(),
+                                    AsyncResponseTransformer.toBytes())
+                            .get();
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof AwsServiceException) {
+                throw (AwsServiceException) cause;
+            }
+            throw e;
+        }
+
+        String body = response.asString(StandardCharsets.UTF_8).trim();
+        long value = Long.parseLong(body);
+        return new CounterSnapshot(value, response.response().eTag());
+    }
+
+    private void writeCounterValue(long value, String eTag, boolean createOnly) throws Exception {
+        PutObjectRequest.Builder requestBuilder =
+                PutObjectRequest.builder()
+                        .bucket(context.getBucketName())
+                        .key(counterPath);
+
+        AwsRequestOverrideConfiguration.Builder overrideBuilder = AwsRequestOverrideConfiguration.builder();
+        if (createOnly) {
+            overrideBuilder.putHeader("If-None-Match", "*");
+        } else if (eTag != null) {
+            overrideBuilder.putHeader("If-Match", eTag);
+        }
+        requestBuilder.overrideConfiguration(overrideBuilder.build());
+
+        try {
+            context.getS3Client()
+                    .putObject(
+                            requestBuilder.build(),
+                            AsyncRequestBody.fromString(String.valueOf(value), StandardCharsets.UTF_8))
+                    .get();
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof AwsServiceException) {
+                throw (AwsServiceException) cause;
+            }
+            throw e;
+        }
+    }
+
+    private static final class CounterSnapshot {
+        private final long counterValue;
+        private final String eTag;
+
+        private CounterSnapshot(long counterValue, String eTag) {
+            this.counterValue = counterValue;
+            this.eTag = eTag;
+        }
     }
 
     // ------------------------------------------------------------------------

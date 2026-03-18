@@ -8,6 +8,7 @@ import org.apache.flink.configuration.Configuration;
 import org.apache.flink.runtime.blob.BlobStoreService;
 import org.apache.flink.runtime.checkpoint.CheckpointRecoveryFactory;
 import org.apache.flink.runtime.highavailability.AbstractHaServices;
+import org.apache.flink.runtime.highavailability.FileSystemJobResultStore;
 import org.apache.flink.runtime.highavailability.JobResultStore;
 import org.apache.flink.runtime.jobmanager.ExecutionPlanStore;
 import org.apache.flink.runtime.leaderelection.LeaderElectionDriverFactory;
@@ -15,6 +16,7 @@ import org.apache.flink.runtime.leaderretrieval.LeaderRetrievalService;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import software.amazon.awssdk.services.s3.S3AsyncClient;
 
 import java.util.concurrent.Executor;
 
@@ -25,15 +27,6 @@ import static org.apache.flink.util.Preconditions.checkNotNull;
  * 
  * <p>Extends {@link AbstractHaServices} to provide leader election, leader retrieval, 
  * job graph storage, and checkpoint recovery using S3 as the coordination backend.
- * 
- * <p>This class follows the same patterns as {@code KubernetesLeaderElectionHaServices},
- * wiring together:
- * <ul>
- *   <li>{@link S3LeaderElectionDriverFactory} - for leader election</li>
- *   <li>{@link S3LeaderRetrievalService} - for leader discovery</li>
- *   <li>{@link S3CheckpointRecoveryFactory} - for checkpoint recovery</li>
- *   <li>{@link S3Utils#createExecutionPlanStore} - for execution plan storage</li>
- * </ul>
  * 
  * <p>Storage layout (as defined in FLIP-XXX):
  * <pre>
@@ -128,8 +121,7 @@ public class S3HighAvailabilityServices extends AbstractHaServices {
             Executor ioExecutor) throws Exception {
         // Use Flink's FileSystemJobResultStore for job results
         // This stores results in the high-availability storage directory
-        return org.apache.flink.runtime.highavailability.FileSystemJobResultStore
-                .fromConfiguration(configuration, ioExecutor);
+        return FileSystemJobResultStore.fromConfiguration(configuration, ioExecutor);
     }
 
     // ------------------------------------------------------------------------
@@ -147,10 +139,7 @@ public class S3HighAvailabilityServices extends AbstractHaServices {
      */
     @Override
     protected LeaderRetrievalService createLeaderRetrievalService(String leaderName) {
-        String leaderPath = context.getLeaderPath(leaderName);
-        LOG.debug("Creating leader retrieval service for '{}' at path: {}", leaderName, leaderPath);
-        
-        return new S3LeaderRetrievalService(context, leaderPath);
+        return new S3LeaderRetrievalService(context, leaderName);
     }
 
     /**
@@ -283,7 +272,7 @@ public class S3HighAvailabilityServices extends AbstractHaServices {
 
     /** Returns the S3 client. Package-private for testing. */
     @Deprecated
-    software.amazon.awssdk.services.s3.S3AsyncClient getS3Client() {
+    S3AsyncClient getS3Client() {
         return context.getS3Client();
     }
 
