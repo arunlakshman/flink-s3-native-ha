@@ -2,6 +2,7 @@ package io.github.arunlakshman.flink.ha.s3;
 
 import io.github.arunlakshman.flink.ha.s3.model.S3HaContext;
 import io.github.arunlakshman.flink.ha.s3.model.StringResourceVersion;
+import io.github.arunlakshman.flink.ha.s3.config.S3HaConfiguration;
 
 import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.runtime.persistence.RetrievableStateStorageHelper;
@@ -10,9 +11,27 @@ import org.apache.flink.runtime.state.RetrievableStateHandle;
 import org.apache.flink.util.Preconditions;
 
 import java.io.Serializable;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 import java.util.Collection;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+
+import software.amazon.awssdk.awscore.AwsRequestOverrideConfiguration;
+import software.amazon.awssdk.awscore.exception.AwsServiceException;
+import software.amazon.awssdk.core.async.AsyncRequestBody;
+import software.amazon.awssdk.core.async.AsyncResponseTransformer;
+import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
+import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.s3.model.S3Object;
 
 /**
  * S3-based implementation of {@link StateHandleStore}.
@@ -100,28 +119,31 @@ public class S3StateHandleStore<T extends Serializable>
 
     @Override
     public RetrievableStateHandle<T> addAndLock(String path, T state) throws Exception {
-        // TODO: 1. Store state using storage.store(state)
-        // TODO: 2. Serialize store handle
-        // TODO: 3. PUT to S3 with If-None-Match: "*"
-        // TODO: 4. Acquire lease-based lock via acquireLock(path)
-        throw new UnsupportedOperationException("TODO: Implement addAndLock");
+        RetrievableStateHandle<T> stateHandle = storage.store(state);
+        byte[] payload = serializeObject(stateHandle);
+
+        awaitPutObject(buildPutRequest(getS3Key(path), null, true), payload);
+        awaitFuture(acquireLock(path));
+        return stateHandle;
     }
 
     @Override
     public void replace(String path, StringResourceVersion version, T state) throws Exception {
-        // TODO: 1. Store new state using storage.store(state)
-        // TODO: 2. Serialize store handle
-        // TODO: 3. PUT to S3 with If-Match: version.getEtag()
-        // TODO: 4. If 412 Precondition Failed, handle conflict as per FLIP Appendix A
-        throw new UnsupportedOperationException("TODO: Implement replace");
+        Preconditions.checkNotNull(version, "Resource version");
+
+        RetrievableStateHandle<T> stateHandle = storage.store(state);
+        byte[] payload = serializeObject(stateHandle);
+
+        awaitPutObject(buildPutRequest(getS3Key(path), version.getEtag(), false), payload);
     }
 
     @Override
     public RetrievableStateHandle<T> getAndLock(String path) throws Exception {
-        // TODO: 1. GET object from S3
-        // TODO: 2. Deserialize state handle
-        // TODO: 3. Acquire lease-based lock via acquireLock(path)
-        throw new UnsupportedOperationException("TODO: Implement getAndLock");
+        byte[] payload = readObjectBytes(getS3Key(path));
+
+        RetrievableStateHandle<T> stateHandle = deserializeHandle(payload);
+        awaitFuture(acquireLock(path));
+        return stateHandle;
     }
 
     @Override
@@ -133,16 +155,27 @@ public class S3StateHandleStore<T extends Serializable>
 
     @Override
     public boolean releaseAndTryRemove(String path) throws Exception {
-        // TODO: 1. Release local lock via release(path)
-        // TODO: 2. Check if other locks exist for this path
-        // TODO: 3. If no other valid locks, DELETE data object from S3
-        throw new UnsupportedOperationException("TODO: Implement releaseAndTryRemove");
+        release(path);
+
+        String ownLockKey = getInstanceLockKey(path);
+        for (S3Object lockObject : listObjects(getLockPath(path))) {
+            String key = lockObject.key();
+            if (key == null || key.equals(ownLockKey)) {
+                continue;
+            }
+
+            if (isValidLock(key)) {
+                return false;
+            }
+        }
+
+        awaitDeleteObject(buildDeleteRequest(getS3Key(path)));
+        return true;
     }
 
     @Override
     public void release(String path) throws Exception {
-        // TODO: DELETE lock object for this instance at {path}/locks/{lockNodeId}
-        throw new UnsupportedOperationException("TODO: Implement release");
+        awaitDeleteObject(buildDeleteRequest(getInstanceLockKey(path)));
     }
 
     @Override
@@ -159,15 +192,45 @@ public class S3StateHandleStore<T extends Serializable>
 
     @Override
     public Collection<String> getAllHandles() throws Exception {
-        // TODO: LIST objects and return their logical paths
-        throw new UnsupportedOperationException("TODO: Implement getAllHandles");
+        String prefix = basePath + "/statehandles/";
+        List<String> handles = new ArrayList<>();
+
+        for (S3Object s3Object : listObjects(prefix)) {
+            String key = s3Object.key();
+            if (key == null || !key.startsWith(prefix) || !key.endsWith("/data")) {
+                continue;
+            }
+
+            String relative = key.substring(prefix.length(), key.length() - "/data".length());
+            if (!relative.isEmpty()) {
+                handles.add(relative);
+            }
+        }
+
+        return handles;
     }
 
     @Override
     public StringResourceVersion exists(String path) throws Exception {
-        // TODO: HEAD object in S3
-        // Return StringResourceVersion if exists, or a version where isExisting() is false
-        throw new UnsupportedOperationException("TODO: Implement exists");
+        try {
+            String eTag =
+                    context.getS3Client()
+                            .headObject(
+                                    HeadObjectRequest.builder()
+                                            .bucket(context.getBucketName())
+                                            .key(getS3Key(path))
+                                            .build())
+                            .get()
+                            .eTag();
+            return StringResourceVersion.valueOf(eTag);
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof AwsServiceException
+                    && ((AwsServiceException) cause).statusCode() == 404) {
+                return StringResourceVersion.NOT_EXISTING;
+            }
+            throw unwrapExecutionException(e);
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -187,11 +250,15 @@ public class S3StateHandleStore<T extends Serializable>
     }
 
     private CompletableFuture<Void> acquireLock(String path) {
-        // TODO: Implement lease acquisition (FLIP Section 3)
-        // 1. PUT lock object with lease timestamp + duration
-        // 2. Use If-None-Match: "*" if creating new
-        // 3. Or handle existing expired leases
-        throw new UnsupportedOperationException("TODO: Implement acquireLock");
+        long leaseTimestamp = System.currentTimeMillis();
+        long leaseDuration = S3HaConfiguration.DEFAULT_LEASE_DURATION;
+        byte[] payload = (leaseTimestamp + "," + leaseDuration).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
+        return context.getS3Client()
+                .putObject(
+                        buildPutRequest(getInstanceLockKey(path), null, true),
+                        AsyncRequestBody.fromBytes(payload))
+                .thenApply(response -> null);
     }
 
     private boolean isLockExpired(long leaseTimestamp, long leaseDuration) {
@@ -210,5 +277,129 @@ public class S3StateHandleStore<T extends Serializable>
     /** Returns the base path. Package-private for testing. */
     String getBasePath() {
         return basePath;
+    }
+
+    private PutObjectRequest buildPutRequest(String key, String etag, boolean createOnly) {
+        PutObjectRequest.Builder requestBuilder =
+                PutObjectRequest.builder()
+                        .bucket(context.getBucketName())
+                        .key(key);
+
+        AwsRequestOverrideConfiguration.Builder overrideBuilder = AwsRequestOverrideConfiguration.builder();
+        if (createOnly) {
+            overrideBuilder.putHeader("If-None-Match", "*");
+        } else if (etag != null) {
+            overrideBuilder.putHeader("If-Match", etag);
+        }
+
+        return requestBuilder.overrideConfiguration(overrideBuilder.build()).build();
+    }
+
+    private DeleteObjectRequest buildDeleteRequest(String key) {
+        return DeleteObjectRequest.builder()
+                .bucket(context.getBucketName())
+                .key(key)
+                .build();
+    }
+
+    private void awaitPutObject(PutObjectRequest request, byte[] payload) throws Exception {
+        awaitFuture(context.getS3Client().putObject(request, AsyncRequestBody.fromBytes(payload)));
+    }
+
+    private void awaitDeleteObject(DeleteObjectRequest request) throws Exception {
+        awaitFuture(context.getS3Client().deleteObject(request));
+    }
+
+    private byte[] readObjectBytes(String key) throws Exception {
+        return awaitFuture(
+                        context.getS3Client()
+                                .getObject(
+                                        GetObjectRequest.builder()
+                                                .bucket(context.getBucketName())
+                                                .key(key)
+                                                .build(),
+                                        AsyncResponseTransformer.toBytes()))
+                .asByteArray();
+    }
+
+    private String readObjectAsString(String key) throws Exception {
+        return new String(readObjectBytes(key), java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    private List<S3Object> listObjects(String prefix) throws Exception {
+        List<S3Object> objects = new ArrayList<>();
+        String continuationToken = null;
+
+        do {
+            ListObjectsV2Response response =
+                    awaitFuture(
+                            context.getS3Client()
+                                    .listObjectsV2(
+                                            ListObjectsV2Request.builder()
+                                                    .bucket(context.getBucketName())
+                                                    .prefix(prefix)
+                                                    .continuationToken(continuationToken)
+                                                    .build()));
+
+            if (response.contents() != null) {
+                objects.addAll(response.contents());
+            }
+            continuationToken = response.nextContinuationToken();
+        } while (continuationToken != null && !continuationToken.isEmpty());
+
+        return objects;
+    }
+
+    private boolean isValidLock(String lockKey) throws Exception {
+        try {
+            String[] tokens = readObjectAsString(lockKey).trim().split(",");
+            if (tokens.length != 2) {
+                return false;
+            }
+
+            long leaseTimestamp = Long.parseLong(tokens[0]);
+            long leaseDuration = Long.parseLong(tokens[1]);
+            return !isLockExpired(leaseTimestamp, leaseDuration);
+        } catch (AwsServiceException e) {
+            if (e.statusCode() == 404) {
+                return false;
+            }
+            throw e;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    private static <R> R awaitFuture(CompletableFuture<R> future) throws Exception {
+        try {
+            return future.get();
+        } catch (ExecutionException e) {
+            throw unwrapExecutionException(e);
+        }
+    }
+
+    private static Exception unwrapExecutionException(ExecutionException e) {
+        Throwable cause = e.getCause();
+        if (cause instanceof AwsServiceException) {
+            return (AwsServiceException) cause;
+        }
+        return e;
+    }
+
+    private static byte[] serializeObject(Serializable value) throws Exception {
+        try (ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                ObjectOutputStream oos = new ObjectOutputStream(baos)) {
+            oos.writeObject(value);
+            oos.flush();
+            return baos.toByteArray();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private RetrievableStateHandle<T> deserializeHandle(byte[] payload) throws Exception {
+        try (ByteArrayInputStream bais = new ByteArrayInputStream(payload);
+                ObjectInputStream ois = new ObjectInputStream(bais)) {
+            return (RetrievableStateHandle<T>) ois.readObject();
+        }
     }
 }
