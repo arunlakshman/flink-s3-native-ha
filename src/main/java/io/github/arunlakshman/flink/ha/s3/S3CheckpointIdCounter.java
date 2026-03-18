@@ -240,7 +240,6 @@ public class S3CheckpointIdCounter implements CheckpointIDCounter {
                 PutObjectRequest.builder()
                         .bucket(context.getBucketName())
                         .key(counterPath);
-
         AwsRequestOverrideConfiguration.Builder overrideBuilder = AwsRequestOverrideConfiguration.builder();
         if (createOnly) {
             overrideBuilder.putHeader("If-None-Match", "*");

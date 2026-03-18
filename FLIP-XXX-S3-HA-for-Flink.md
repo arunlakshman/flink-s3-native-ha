@@ -770,6 +770,32 @@ For local integration testing, we will use **MinIO** or **LocalStack** to provid
 - **Atomicity**: Verify ETag-based conditional updates handle conflicts correctly
 - **Consistency**: Verify strong read-after-write consistency for all metadata operations
 
+### Repository Integration Test Execution Strategy
+
+The repository keeps a strict package and naming split:
+
+- **Unit tests**: `io.github.arunlakshman.flink.ha.s3` with `*Test` names
+- **Integration tests**: `io.github.arunlakshman.flink.ha.s3.it` with `*IT` names
+
+Integration tests use **Testcontainers MinIO** and are skipped automatically when Docker is unavailable.
+
+Local run commands:
+
+- Run unit tests only:
+  `mvn -Dtest='*Test' test`
+- Run integration tests only:
+  `mvn -Dtest='*IT' test`
+- Run integration tests with skip-guard (recommended for CI):
+  `./scripts/run-minio-it.sh`
+- Run a single integration class:
+  `mvn -Dtest=S3CheckpointIdCounterMinioIT test`
+
+CI strategy:
+
+1. **Unit phase (fast gate)**: run `mvn -Dtest='*Test' test`
+2. **Integration phase (container-enabled runner)**: run `./scripts/run-minio-it.sh`
+3. Keep integration failures blocking for merge, since they validate real S3-compatible semantics (`If-None-Match`, `If-Match`, `412`) that mocks cannot fully prove.
+
 ### End-to-End Tests
 
 Using **Minikube** with **MinIO** or **LocalStack**:

@@ -118,6 +118,16 @@ public class S3LeaderElectionDriver implements LeaderElectionDriver {
             this.currentLeaderEtag = response.eTag();
         } catch (AwsServiceException e) {
             if (isPreconditionFailed(e)) {
+                if (currentLeaderEtag == null) {
+                    try {
+                        if (tryTakeoverExpiredLease(componentId, key, leaderInformation, payload)) {
+                            return;
+                        }
+                    } catch (Exception takeoverException) {
+                        reportError(takeoverException);
+                        return;
+                    }
+                }
                 clearLeadershipState();
                 listener.onRevokeLeadership();
                 return;
@@ -224,14 +234,12 @@ public class S3LeaderElectionDriver implements LeaderElectionDriver {
                 PutObjectRequest.builder()
                         .bucket(context.getBucketName())
                         .key(key);
-
         AwsRequestOverrideConfiguration.Builder overrideBuilder = AwsRequestOverrideConfiguration.builder();
         if (createOnly) {
             overrideBuilder.putHeader("If-None-Match", "*");
         } else if (etag != null) {
             overrideBuilder.putHeader("If-Match", etag);
         }
-
         return requestBuilder.overrideConfiguration(overrideBuilder.build()).build();
     }
 
@@ -265,6 +273,10 @@ public class S3LeaderElectionDriver implements LeaderElectionDriver {
     private Optional<io.github.arunlakshman.flink.ha.s3.model.LeaderInformation> readRemoteLeaderInformation(
             String key)
             throws Exception {
+        return readRemoteLeaderSnapshot(key).flatMap(snapshot -> snapshot.leaderInformation);
+    }
+
+    private Optional<RemoteLeaderSnapshot> readRemoteLeaderSnapshot(String key) throws Exception {
         ResponseBytes<GetObjectResponse> objectBytes =
                 awaitFuture(
                         context.getS3Client()
@@ -275,7 +287,47 @@ public class S3LeaderElectionDriver implements LeaderElectionDriver {
                                                 .build(),
                                         AsyncResponseTransformer.toBytes()));
         String payload = objectBytes.asUtf8String();
-        return S3Utils.parseLeaderInformationSafely(payload);
+        Optional<io.github.arunlakshman.flink.ha.s3.model.LeaderInformation> parsed =
+                S3Utils.parseLeaderInformationSafely(payload);
+        return Optional.of(new RemoteLeaderSnapshot(parsed, objectBytes.response().eTag()));
+    }
+
+    private boolean tryTakeoverExpiredLease(
+            String componentId,
+            String key,
+            LeaderInformation leaderInformation,
+            byte[] payload)
+            throws Exception {
+        Optional<RemoteLeaderSnapshot> remoteSnapshot = readRemoteLeaderSnapshot(key);
+        if (remoteSnapshot.isEmpty()) {
+            return false;
+        }
+
+        RemoteLeaderSnapshot snapshot = remoteSnapshot.get();
+        if (snapshot.eTag == null) {
+            return false;
+        }
+        if (snapshot.leaderInformation.isPresent() && isLeaseValid(snapshot.leaderInformation.get())) {
+            return false;
+        }
+
+        try {
+            PutObjectResponse response =
+                    awaitFuture(
+                            context.getS3Client()
+                                    .putObject(
+                                            buildPutRequest(key, false, snapshot.eTag),
+                                            AsyncRequestBody.fromBytes(payload)));
+            this.currentComponentId = componentId;
+            this.currentLeaderInformation = leaderInformation;
+            this.currentLeaderEtag = response.eTag();
+            return true;
+        } catch (AwsServiceException e) {
+            if (isPreconditionFailed(e) || isNotFound(e)) {
+                return false;
+            }
+            throw e;
+        }
     }
 
     private boolean isLeaseValid(io.github.arunlakshman.flink.ha.s3.model.LeaderInformation remoteInfo) {
@@ -332,6 +384,18 @@ public class S3LeaderElectionDriver implements LeaderElectionDriver {
                 throw (Exception) cause;
             }
             throw e;
+        }
+    }
+
+    private static final class RemoteLeaderSnapshot {
+        private final Optional<io.github.arunlakshman.flink.ha.s3.model.LeaderInformation> leaderInformation;
+        private final String eTag;
+
+        private RemoteLeaderSnapshot(
+                Optional<io.github.arunlakshman.flink.ha.s3.model.LeaderInformation> leaderInformation,
+                String eTag) {
+            this.leaderInformation = leaderInformation;
+            this.eTag = eTag;
         }
     }
 }

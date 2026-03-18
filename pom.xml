@@ -22,6 +22,7 @@
         <jackson.version>2.15.2</jackson.version>
         <junit.version>5.9.3</junit.version>
         <mockito.version>5.4.0</mockito.version>
+        <testcontainers.version>1.21.4</testcontainers.version>
         <skipTests>false</skipTests>
     </properties>
 
@@ -96,6 +97,18 @@
             <version>${mockito.version}</version>
             <scope>test</scope>
         </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <version>${testcontainers.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>minio</artifactId>
+            <version>${testcontainers.version}</version>
+            <scope>test</scope>
+        </dependency>
 
         <!-- Lombok for reducing boilerplate -->
         <dependency>
@@ -123,6 +136,10 @@
                 <version>3.0.0</version>
                 <configuration>
                     <skipTests>${skipTests}</skipTests>
+                    <includes>
+                        <include>**/*Test.java</include>
+                        <include>**/*IT.java</include>
+                    </includes>
                 </configuration>
             </plugin>
         </plugins>
