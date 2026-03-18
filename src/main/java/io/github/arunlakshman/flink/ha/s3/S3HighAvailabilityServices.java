@@ -17,7 +17,13 @@ import org.apache.flink.runtime.leaderretrieval.LeaderRetrievalService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
+import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
+import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
+import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.S3Object;
 
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 
 import static org.apache.flink.util.Preconditions.checkNotNull;
@@ -206,11 +212,8 @@ public class S3HighAvailabilityServices extends AbstractHaServices {
     protected void internalCleanup() throws Exception {
         LOG.info("Cleaning up S3 HA data for cluster: {} at s3://{}/{}", 
                 context.getClusterId(), context.getBucketName(), context.getClusterPath());
-        
-        // TODO: Delete all S3 objects under clusterPath
-        // This requires implementing S3Utils.deleteObjectsWithPrefix()
-        throw new UnsupportedOperationException(
-                "TODO: Implement internalCleanup - delete all objects under: " + context.getClusterPath());
+
+        deleteAllObjectsWithPrefix(context.getClusterPath());
     }
 
     /**
@@ -228,13 +231,10 @@ public class S3HighAvailabilityServices extends AbstractHaServices {
     @Override
     protected void internalCleanupJobData(JobID jobID) throws Exception {
         LOG.info("Cleaning up S3 HA data for job: {} in cluster: {}", jobID, context.getClusterId());
-        
-        // TODO: Delete job-specific S3 objects
-        // - context.getLeaderPath(jobID.toString())
-        // - context.getJobGraphPath(jobID)
-        // - context.getJobPath(jobID) + "/*"
-        throw new UnsupportedOperationException(
-                "TODO: Implement internalCleanupJobData - delete objects for job: " + jobID);
+
+        deleteAllObjectsWithPrefix(context.getLeaderPath(jobID.toString()));
+        deleteAllObjectsWithPrefix(context.getJobGraphPath(jobID));
+        deleteAllObjectsWithPrefix(context.getJobPath(jobID));
     }
 
     // ------------------------------------------------------------------------
@@ -292,5 +292,51 @@ public class S3HighAvailabilityServices extends AbstractHaServices {
     @Deprecated
     String getClusterId() {
         return context.getClusterId();
+    }
+
+    private void deleteAllObjectsWithPrefix(String prefix) throws Exception {
+        String continuationToken = null;
+        boolean hasMorePages;
+
+        do {
+            ListObjectsV2Request.Builder listRequestBuilder =
+                    ListObjectsV2Request.builder()
+                            .bucket(context.getBucketName())
+                            .prefix(prefix);
+            if (continuationToken != null) {
+                listRequestBuilder.continuationToken(continuationToken);
+            }
+
+            ListObjectsV2Response response =
+                    awaitFuture(context.getS3Client().listObjectsV2(listRequestBuilder.build()));
+
+            for (S3Object object : response.contents()) {
+                String key = object.key();
+                if (key != null) {
+                    awaitFuture(
+                            context.getS3Client()
+                                    .deleteObject(
+                                            DeleteObjectRequest.builder()
+                                                    .bucket(context.getBucketName())
+                                                    .key(key)
+                                                    .build()));
+                }
+            }
+
+            continuationToken = response.nextContinuationToken();
+            hasMorePages = Boolean.TRUE.equals(response.isTruncated());
+        } while (hasMorePages);
+    }
+
+    private static <T> T awaitFuture(CompletableFuture<T> future) throws Exception {
+        try {
+            return future.get();
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof Exception) {
+                throw (Exception) cause;
+            }
+            throw e;
+        }
     }
 }

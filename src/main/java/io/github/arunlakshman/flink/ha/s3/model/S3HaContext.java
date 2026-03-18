@@ -1,5 +1,7 @@
 package io.github.arunlakshman.flink.ha.s3.model;
 
+import io.github.arunlakshman.flink.ha.s3.config.S3HaConfiguration;
+
 import org.apache.flink.api.common.JobID;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.HighAvailabilityOptions;
@@ -8,7 +10,13 @@ import org.apache.flink.util.Preconditions;
 import lombok.Getter;
 import lombok.ToString;
 
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
+import software.amazon.awssdk.services.s3.S3AsyncClientBuilder;
+import software.amazon.awssdk.services.s3.S3Configuration;
 
 import java.net.URI;
 
@@ -207,10 +215,35 @@ public final class S3HaContext {
      * @return Configured S3AsyncClient
      */
     private static S3AsyncClient createS3Client(Configuration configuration) {
-        // TODO: Build S3AsyncClient from configuration
-        // - Parse endpoint, region, credentials from config
-        // - Support both AWS S3 and S3-compatible storage (MinIO, etc.)
-        throw new UnsupportedOperationException("TODO: Implement createS3Client");
+        Preconditions.checkNotNull(configuration, "Configuration");
+
+        S3AsyncClientBuilder builder = S3AsyncClient.builder();
+
+        String region = configuration.getString(S3HaConfiguration.S3_HA_REGION, null);
+        String resolvedRegion = (region == null || region.isBlank()) ? "us-east-1" : region.trim();
+        builder.region(Region.of(resolvedRegion));
+
+        String endpoint = configuration.getString(S3HaConfiguration.S3_HA_ENDPOINT, null);
+        if (endpoint != null && !endpoint.isBlank()) {
+            builder.endpointOverride(URI.create(endpoint.trim()));
+        }
+
+        String accessKey = configuration.getString(S3HaConfiguration.S3_HA_ACCESS_KEY, null);
+        String secretKey = configuration.getString(S3HaConfiguration.S3_HA_SECRET_KEY, null);
+        if (accessKey != null && !accessKey.isBlank() && secretKey != null && !secretKey.isBlank()) {
+            builder.credentialsProvider(
+                    StaticCredentialsProvider.create(
+                            AwsBasicCredentials.create(accessKey.trim(), secretKey.trim())));
+        } else {
+            builder.credentialsProvider(DefaultCredentialsProvider.create());
+        }
+
+        boolean pathStyleAccessEnabled =
+                Boolean.parseBoolean(configuration.getString(S3HaConfiguration.S3_HA_PATH_STYLE, "false"));
+        builder.serviceConfiguration(
+                S3Configuration.builder().pathStyleAccessEnabled(pathStyleAccessEnabled).build());
+
+        return builder.build();
     }
 
     /**
